@@ -8,6 +8,7 @@
 # sync -> 10gen/apix-dashboards
 # sync -> mongodb/atlas-cli-core
 # sync -> mongodb/atlas-github-action
+# sync -> mongodb-labs/atlas-cli-plugin-v2
 
 name: Dependabot PR automation
 
