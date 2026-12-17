@@ -2,7 +2,7 @@
 
 Add `# sync -> owner/repository` to workflow under `.github/workflows/` to add target.
 
-Merge workflow changes to `main`, then manually run the `Sync workflows` GitHub Action to propagate changes and open generated PRs.
+Merge workflow changes to `main`, then cut a release tag. The `Sync workflows` GitHub Action runs automatically when a `v*` tag is pushed, propagating the release's changes and opening generated PRs; it can also be dispatched manually.
 
 ## Referencing reusable workflows and actions
 
@@ -21,7 +21,7 @@ the highest `v<number>` release tag. The tag travels with the pin as a trailing 
 A run ships the release's content: both the caller bodies written to targets and the pins
 inside them come from the latest tag, not from the dispatched commit. So a run that only moves
 `main` rewrites nothing and opens no pull request, and targets move only when a new tag is cut.
-Merge changes and cut a tag before dispatching: a caller that passes an input the pinned
+Merge changes and cut a tag before the run picks them up: a caller that passes an input the pinned
 release's reusable workflow does not have fails at runtime in every target.
 
 A `./` or `$/` reference that does not exist fails the run rather than shipping a broken

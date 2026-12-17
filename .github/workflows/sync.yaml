@@ -2,6 +2,16 @@ name: Sync workflows
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - v*
+
+# Runs create PRs in target repositories, so overlapping runs would race on the
+# same branches. Queue runs instead: a tag-triggered run waits for any manual
+# run in flight, and vice versa.
+concurrency:
+  group: sync-workflows
+  cancel-in-progress: false
 
 permissions:
   contents: read
