@@ -28,7 +28,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
-    "@vercel/ncc": "^0.45.0",
+    "@vercel/ncc": "^0.45.1",
     "globals": "^17.15.0",
     "prettier": "^3.10.2",
     "vitest": "^5.1.2",
