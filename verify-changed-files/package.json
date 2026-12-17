@@ -27,7 +27,7 @@
     "@actions/exec": "^3.0.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vercel/ncc": "^0.45.1",
     "globals": "^17.15.0",
     "prettier": "^3.10.2",
