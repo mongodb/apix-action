@@ -27,7 +27,9 @@ Each action has its own README with detailed usage instructions. Click the links
 
 ## Sync Workflows
 
-To sync all workflows to their configured repositories, start the **Sync workflows** GitHub Actions workflow from the [Actions](../../actions/workflows/sync.yaml) page and select **Run workflow**.
+Sync runs automatically whenever a release tag (`v*`) is pushed, so every release propagates its workflow changes to the configured repositories.
+
+To sync manually (for example to re-run a release or pick up a newly installed repository), start the **Sync workflows** GitHub Actions workflow from the [Actions](../../actions/workflows/sync.yaml) page and select **Run workflow**.
 
 From the command line, run:
 
