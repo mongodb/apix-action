@@ -12,6 +12,7 @@
 # sync -> mongodb/atlas-cli-plugin-example
 # sync -> mongodb/atlas-github-action
 # sync -> mongodb-forks/digest
+# sync -> mongodb-labs/atlas-cli-plugin-v2
 
 name: Create Jira Ticket
 
