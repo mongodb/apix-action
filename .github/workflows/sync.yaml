@@ -19,7 +19,7 @@ permissions:
 jobs:
   build:
     name: Build sync binary
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     outputs:
       owners: ${{ steps.owners.outputs.owners }}
     steps:
@@ -58,7 +58,7 @@ jobs:
   sync:
     name: Sync workflows to repositories
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         owner: ${{ fromJSON(needs.build.outputs.owners) }}
@@ -118,7 +118,7 @@ jobs:
     name: Summarize created PRs
     if: ${{ always() && needs.build.result == 'success' }}
     needs: [build, sync]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - name: Download sync binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
