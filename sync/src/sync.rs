@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, error, info};
 
 use crate::{
+    local_refs::Rewriter,
     scan::MARKER_PREFIX,
     shared::{GithubToken, Repo, SyncWorkflow, expected_workflows},
 };
@@ -75,6 +76,77 @@ pub async fn sync(
     remove_orphans(workflows, repositories, &targets).await?;
 
     Ok(())
+}
+
+/// Bump source repository references in the workflows and actions each target owns.
+pub async fn bump_references(
+    rewriter: &Rewriter,
+    repositories: &[Repo],
+    targets: &Path,
+) -> Result<()> {
+    for repository in repositories {
+        let root = targets
+            .join(repository.owner.as_str())
+            .join(repository.repository.as_str());
+        for path in repository_owned_candidates(&root).await? {
+            let contents = tokio::fs::read_to_string(&path)
+                .await
+                .with_context(|| format!("reading {}", path.display()))?;
+            // Generated files are already pinned by `sync`.
+            if contents.starts_with(MARKER_PREFIX) {
+                continue;
+            }
+            let bumped = rewriter.bump(&contents)?;
+            if bumped != contents {
+                tokio::fs::write(&path, bumped)
+                    .await
+                    .with_context(|| format!("writing {}", path.display()))?;
+                info!(path = %path.display(), "references bumped");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// Workflow and action files in a checkout. Symlinks are skipped so that a target cannot
+// point a write outside its own checkout.
+async fn repository_owned_candidates(root: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut directories = vec![root.join(".github")];
+    let mut files = vec![root.join("action.yml"), root.join("action.yaml")];
+    while let Some(directory) = directories.pop() {
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", directory.display()));
+            }
+        };
+        while let Some(entry) = entries.next_entry().await.context("reading next entry")? {
+            let kind = entry.file_type().await.context("get file type")?;
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for path in files {
+        let is_yaml = path
+            .extension()
+            .is_some_and(|extension| extension == "yml" || extension == "yaml");
+        let is_file = tokio::fs::symlink_metadata(&path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        if is_yaml && is_file {
+            candidates.push(path);
+        }
+    }
+
+    Ok(candidates)
 }
 
 /// Collect every repository targeted by a workflow sync.
@@ -293,6 +365,8 @@ mod tests {
     use git2::{Repository, Signature};
     use non_empty_string::NonEmptyString;
 
+    use crate::local_refs::{ReleaseRef, Rewriter};
+
     use super::{refresh_repository, remove_orphans, repositories_needing_pr};
     use crate::shared::{GithubToken, Repo, SyncWorkflow};
 
@@ -468,6 +542,65 @@ mod tests {
         assert!(!workflows.join("synced.yaml").exists());
 
         fs::remove_dir_all(targets)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bump_references_updates_only_repository_owned_files() -> Result<()> {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let source_path =
+            std::env::temp_dir().join(format!("apix-source-{}-{unique}", std::process::id()));
+        fs::create_dir_all(source_path.join("token"))?;
+        let source = Repository::init(&source_path)?;
+        fs::write(source_path.join("token/action.yaml"), "name: token\n")?;
+        let mut index = source.index()?;
+        index.add_path(Path::new("token/action.yaml"))?;
+        index.write()?;
+        let tree = source.find_tree(index.write_tree()?)?;
+        let signature = Signature::now("test", "test@example.com")?;
+        let release = source.commit(Some("HEAD"), &signature, &signature, "v2", &tree, &[])?;
+        let rewriter = Rewriter::new(
+            "mongodb/apix-action".parse()?,
+            source_path.clone(),
+            ReleaseRef {
+                sha: release.to_string(),
+                tag: "v2".to_string(),
+            },
+        );
+
+        let old = "      - uses: mongodb/apix-action/token@v1\n";
+        let synced = format!("{}synced.yaml\n{old}", super::MARKER_PREFIX);
+        let targets = target_with_workflows(
+            "bump",
+            &[
+                ("own.yaml", old),
+                ("synced.yaml", &synced),
+                ("notes.md", old),
+            ],
+        )?;
+        let repository = targets.join("owner/repository");
+        fs::create_dir_all(repository.join(".github/actions/setup"))?;
+        fs::write(repository.join(".github/actions/setup/action.yml"), old)?;
+        fs::write(repository.join("action.yaml"), old)?;
+
+        super::bump_references(&rewriter, &[repo("repository")], &targets).await?;
+
+        let new = format!("      - uses: mongodb/apix-action/token@{release} # v2\n");
+        for path in [
+            ".github/workflows/own.yaml",
+            ".github/actions/setup/action.yml",
+            "action.yaml",
+        ] {
+            assert_eq!(fs::read_to_string(repository.join(path))?, new, "{path}");
+        }
+        let workflows = repository.join(".github/workflows");
+        assert_eq!(fs::read_to_string(workflows.join("synced.yaml"))?, synced);
+        assert_eq!(fs::read_to_string(workflows.join("notes.md"))?, old);
+
+        fs::remove_dir_all(targets)?;
+        fs::remove_dir_all(source_path)?;
         Ok(())
     }
 

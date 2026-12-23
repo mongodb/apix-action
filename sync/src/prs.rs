@@ -12,7 +12,10 @@ use redacted::FullyRedacted;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::shared::{GithubToken, Repo};
+use crate::{
+    scan::MARKER_PREFIX,
+    shared::{GithubToken, Repo},
+};
 
 const LABEL: &str = "apix-action";
 const TITLE: &str = "ci: apix-action updates";
@@ -102,6 +105,11 @@ pub async fn create(
                 repository.owner, repository.repository
             )
         })?;
+        let needs_review = touches_repository_owned_files(&path)?;
+        let mut body = description(&actions);
+        if needs_review {
+            body = format!("{body}\n\n{MANUAL_MERGE_NOTE}");
+        }
         let base = publish_changes(&github, &repository, &path, &branch)
             .await
             .with_context(|| {
@@ -114,7 +122,7 @@ pub async fn create(
         let pull_request = github
             .pulls(repository.owner.as_str(), repository.repository.as_str())
             .create(TITLE, format!("{}:{branch}", repository.owner), &base)
-            .body(description(&actions))
+            .body(body)
             .send()
             .await
             .with_context(|| {
@@ -141,8 +149,10 @@ pub async fn create(
 
         // Arm auto-merge so the PR merges once the required checks pass. apix-bot is
         // exempt from the review rule, so no approval is required; a failure here is
-        // not fatal because the PR can still be merged by hand.
+        // not fatal because the PR can still be merged by hand. PRs touching files the
+        // target wrote are left for a person, since nothing else would review them.
         match &pull_request.node_id {
+            _ if needs_review => info!(url = %url, "leaving pull request for review"),
             Some(node_id) => {
                 if let Err(error) = enable_auto_merge(&github, node_id).await {
                     warn!(url = %url, error = %error, "could not enable auto-merge");
@@ -273,8 +283,11 @@ fn statuses(path: &Path) -> Result<Vec<(String, Status)>> {
 fn changed_workflows(path: &Path) -> Result<ChangedWorkflows> {
     let mut actions = ChangedWorkflows::default();
     for (path, status) in statuses(path)? {
-        let Some(path) = path.strip_prefix(".github/workflows/") else {
-            continue;
+        // Workflows are listed by file name, action files by their full path.
+        let path = match path.strip_prefix(".github/workflows/") {
+            Some(workflow) => workflow,
+            None if path.ends_with("action.yml") || path.ends_with("action.yaml") => &path,
+            None => continue,
         };
         // Retired workflows are reported separately so reviewers see what is being removed.
         if status.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
@@ -289,6 +302,24 @@ fn changed_workflows(path: &Path) -> Result<ChangedWorkflows> {
     actions.removed.dedup();
     Ok(actions)
 }
+
+/// Whether any added or modified file is one the target repository wrote itself.
+fn touches_repository_owned_files(path: &Path) -> Result<bool> {
+    for (file, status) in statuses(path)? {
+        if status.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+            continue;
+        }
+        let contents = fs::read_to_string(path.join(&file))
+            .with_context(|| format!("reading changed file {file}"))?;
+        if !contents.starts_with(MARKER_PREFIX) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+const MANUAL_MERGE_NOTE: &str = "Auto-merge is off because this changes files this repository wrote itself. Review and merge it by hand.";
 
 // Build the Markdown body listing workflows changed for one repository.
 fn description(actions: &ChangedWorkflows) -> String {
@@ -496,14 +527,19 @@ async fn publish_changes(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::SystemTime};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use anyhow::Result;
+    use git2::Repository;
 
     use super::{
         ChangedWorkflows, CreatedPullRequest, changed_workflows, description, file_changes,
-        summary_directory,
+        summary_directory, touches_repository_owned_files,
     };
+    use crate::scan::MARKER_PREFIX;
 
     #[test]
     fn description_lists_changed_actions() {
@@ -659,6 +695,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![".github/workflows/removed.yaml"]
         );
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn detects_changes_to_repository_owned_files() -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("apix-owned-{}-{unique}", std::process::id()));
+        Repository::init(&root)?;
+
+        fs::write(
+            root.join("synced.yaml"),
+            format!("{MARKER_PREFIX}synced.yaml\n"),
+        )?;
+        assert!(!touches_repository_owned_files(&root)?);
+
+        fs::write(root.join("own.yaml"), "name: own\n")?;
+        assert!(touches_repository_owned_files(&root)?);
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn changed_workflows_lists_action_files_by_full_path() -> Result<()> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("apix-actions-{}-{unique}", std::process::id()));
+        Repository::init(&root)?;
+        fs::write(root.join("action.yaml"), "name: root\n")?;
+
+        assert_eq!(changed_workflows(&root)?.changed, vec!["action.yaml"]);
 
         fs::remove_dir_all(root)?;
         Ok(())

@@ -37,6 +37,8 @@ From the command line, run:
 gh workflow run sync.yaml
 ```
 
+Besides writing the shared workflows, sync moves every `mongodb/apix-action` reference in a target's own workflow and action files to the latest release. Those pull requests are not auto-merged, so someone has to review them.
+
 ## License
 
 This project is licensed under the Apache License 2.0 - see the [LICENSE](./LICENSE) file for details.

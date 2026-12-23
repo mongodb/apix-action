@@ -88,6 +88,75 @@ impl Rewriter {
         ))
     }
 
+    /// Move references to the source repository's actions up to the release.
+    ///
+    /// Unlike `rewrite`, this runs on files the target wrote, so anything that cannot be
+    /// bumped safely is left as it is: a path the release does not have, or a commit
+    /// newer than the release.
+    pub fn bump(&self, contents: &str) -> Result<String> {
+        let source = format!(
+            "{}/{}/",
+            self.source.owner.as_str(),
+            self.source.repository.as_str()
+        );
+        let mut bumped = String::with_capacity(contents.len());
+        for line in contents.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            match self.bump_line(body, &source)? {
+                Some(new) => {
+                    bumped.push_str(&new);
+                    bumped.push_str(&line[body.len()..]);
+                }
+                None => bumped.push_str(line),
+            }
+        }
+
+        Ok(bumped)
+    }
+
+    // The replacement for one line, or `None` to keep it.
+    fn bump_line(&self, line: &str, source: &str) -> Result<Option<String>> {
+        let Some((prefix, value)) = split_uses(line) else {
+            return Ok(None);
+        };
+        let Some((path, rest)) = value
+            .strip_prefix(source)
+            .and_then(|reference| reference.split_once('@'))
+        else {
+            return Ok(None);
+        };
+        let Some(git_ref) = rest.split_whitespace().next() else {
+            return Ok(None);
+        };
+        if !self.exists_at_release(path)? || self.is_newer_than_release(git_ref)? {
+            return Ok(None);
+        }
+
+        Ok(Some(format!(
+            "{prefix}uses: {source}{path}@{} # {}",
+            self.release.sha, self.release.tag
+        )))
+    }
+
+    // Whether `git_ref` is a full commit SHA that descends from the release.
+    fn is_newer_than_release(&self, git_ref: &str) -> Result<bool> {
+        if git_ref.len() != 40 {
+            return Ok(false);
+        }
+        let Ok(commit) = Oid::from_str(git_ref) else {
+            return Ok(false);
+        };
+        let repository = self.repository()?;
+        if repository.find_commit(commit).is_err() {
+            return Ok(false);
+        }
+        let release = self.release_commit(&repository)?.id();
+
+        repository
+            .graph_descendant_of(commit, release)
+            .context("comparing a reference with the release")
+    }
+
     /// Returns whether `path` is present at the release commit the run pins to.
     fn exists_at_release(&self, path: &str) -> Result<bool> {
         let repository = self.repository()?;
@@ -133,17 +202,7 @@ struct LocalReference<'a> {
 // Recognize `uses: ./path` or `uses: $/path`, ignoring any trailing comment the
 // source line carried.
 fn parse_local_reference(line: &str) -> Option<LocalReference<'_>> {
-    // `uses:` appears both as a mapping key and as the first key of a sequence item.
-    let key = line.find("uses:")?;
-    let (prefix, rest) = line.split_at(key);
-    if !prefix
-        .chars()
-        .all(|character| character.is_whitespace() || character == '-')
-    {
-        return None;
-    }
-
-    let value = rest.strip_prefix("uses:")?.trim_start();
+    let (prefix, value) = split_uses(line)?;
     let local_prefix = LOCAL_PREFIXES
         .iter()
         .find(|candidate| value.starts_with(**candidate))?;
@@ -155,6 +214,21 @@ fn parse_local_reference(line: &str) -> Option<LocalReference<'_>> {
     // `owner/name/path@sha` reference cannot carry.
     let path = path.trim_end_matches('/');
     (!path.is_empty()).then_some(LocalReference { prefix, path })
+}
+
+// Split a `uses:` line into what precedes the key and the value after it.
+fn split_uses(line: &str) -> Option<(&str, &str)> {
+    // `uses:` appears both as a mapping key and as the first key of a sequence item.
+    let key = line.find("uses:")?;
+    let (prefix, rest) = line.split_at(key);
+    if !prefix
+        .chars()
+        .all(|character| character.is_whitespace() || character == '-')
+    {
+        return None;
+    }
+
+    Some((prefix, rest.strip_prefix("uses:")?.trim_start()))
 }
 
 /// Resolve the highest `v<number>` tag at `root` to the commit it points at.
@@ -540,6 +614,68 @@ mod tests {
 
         assert!(error.to_string().contains("_typo.yaml"));
 
+        fs::remove_dir_all(root).expect("clean up");
+    }
+
+    #[test]
+    fn bump_moves_direct_references_to_the_release() {
+        let root = root_with_workflow("bump");
+        let contents = concat!(
+            "      - uses: mongodb/apix-action/create-jira@v16\n",
+            "        uses: mongodb/apix-action/create-jira@0123456789012345678901234567890123456789 # v16\n",
+            "    uses: mongodb/apix-action/.github/workflows/_close-jira.yaml@main\n",
+        );
+
+        let bumped = rewriter(root.clone())
+            .bump(contents)
+            .expect("bump succeeds");
+
+        let sha = tag_sha(&root, "v18");
+        assert_eq!(
+            bumped,
+            format!(
+                concat!(
+                    "      - uses: mongodb/apix-action/create-jira@{sha} # v18\n",
+                    "        uses: mongodb/apix-action/create-jira@{sha} # v18\n",
+                    "    uses: mongodb/apix-action/.github/workflows/_close-jira.yaml@{sha} # v18\n",
+                ),
+                sha = sha
+            )
+        );
+        fs::remove_dir_all(root).expect("clean up");
+    }
+
+    #[test]
+    fn bump_leaves_references_it_does_not_own_or_cannot_resolve() {
+        let root = root_with_workflow("bump-foreign");
+        let contents = concat!(
+            "      - uses: actions/checkout@v4\n",
+            "      - uses: mongodb/apix-action-fork/create-jira@v16\n",
+            "      - uses: ./create-jira\n",
+            "      - uses: mongodb/apix-action/retired-action@v16\n",
+            "        run: echo uses: mongodb/apix-action/create-jira@v16\n",
+        );
+
+        let bumped = rewriter(root.clone())
+            .bump(contents)
+            .expect("bump succeeds");
+
+        assert_eq!(bumped, contents);
+        fs::remove_dir_all(root).expect("clean up");
+    }
+
+    #[test]
+    fn bump_never_downgrades_a_commit_newer_than_the_release() {
+        let root = root_with_workflow("bump-ahead");
+        fs::write(root.join("create-jira/action.yaml"), "name: newer\n").expect("write action");
+        let newer = commit_all(&root, "after the release");
+        let contents = format!("      - uses: mongodb/apix-action/create-jira@{newer}\n");
+
+        let bumped = rewriter(root.clone())
+            .bump(&contents)
+            .expect("bump succeeds");
+
+        assert_eq!(bumped, contents);
         fs::remove_dir_all(root).expect("clean up");
     }
 

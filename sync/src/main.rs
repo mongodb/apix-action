@@ -106,6 +106,7 @@ async fn main() -> Result<()> {
         token.clone(),
     )
     .await?;
+    sync::bump_references(&rewriter, &repositories, &targets_directory).await?;
     info!("sync complete");
 
     // Ensure every target has `apix-action`, which the PR phase uses to find old generated PRs.
